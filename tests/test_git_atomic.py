@@ -844,6 +844,161 @@ class GitAtomicTestCase(unittest.TestCase):
         self.assertEqual(proc_rb.returncode, 0, proc_rb.stderr)
         self.assertIn("Restored backup:", proc_rb.stdout)
 
+    # ------------------------------------------------------------------
+    # Test 11: Symlink & directory-prefix --paths in Micro-Commit Mode
+    # ------------------------------------------------------------------
+    def test_11_symlink_and_directory_scoped_micro_commit(self) -> None:
+        self._write("target.txt", "v1\n")
+        self._write("keep_wip.txt", "base\n")
+        self._commit_all("chore: init")
+
+        os.symlink("target.txt", self.repo / "my_link.txt")
+        self._write("pkg/mod_a.py", "A = 1\n")
+        self._write("pkg/sub/mod_b.py", "B = 2\n")
+        self._write("keep_wip.txt", "wip edit\n")
+
+        # Typo alongside valid path must fail cleanly without partial commit
+        _, err_typo = self._run_atomic(
+            "commit",
+            "-m",
+            "feat: bad path list",
+            "--paths",
+            "my_link.txt",
+            "does_not_exist.py",
+            expect_ok=False,
+        )
+        self.assertEqual(err_typo["error_code"], "no_matching_changes")
+        self.assertEqual(err_typo["unmatched_paths"], ["does_not_exist.py"])
+
+        # Commit ONLY the symlink (must not dereference my_link.txt -> target.txt!)
+        _, sym_res = self._run_atomic(
+            "commit",
+            "-m",
+            "feat: add my_link symlink",
+            "--paths",
+            "my_link.txt",
+        )
+        self.assertTrue(sym_res["applied"])
+        self.assertEqual(sym_res["commits"][0]["files"], ["my_link.txt"])
+        self.assertTrue((self.repo / "my_link.txt").is_symlink())
+
+        # Commit directory prefix 'pkg/' while leaving keep_wip.txt uncommitted
+        _, dir_res = self._run_atomic(
+            "commit",
+            "-m",
+            "feat(pkg): add mod_a and mod_b",
+            "--paths",
+            "pkg/",
+        )
+        self.assertTrue(dir_res["applied"])
+        self.assertEqual(
+            dir_res["commits"][0]["files"], ["pkg/mod_a.py", "pkg/sub/mod_b.py"]
+        )
+        status = self._git("status", "--porcelain").stdout
+        self.assertIn("keep_wip.txt", status)
+        self.assertNotIn("pkg/", status)
+
+    # ------------------------------------------------------------------
+    # Test 12: Embedded Git repository / submodule gitlink (160000) support
+    # ------------------------------------------------------------------
+    def test_12_submodule_gitlink_support(self) -> None:
+        self._write("app.py", "X = 1\n")
+        self._commit_all("chore: init parent")
+
+        # Create an embedded git repo (e.g. cloned workspace skill or submodule)
+        sub = self.repo / "vendor" / "subskill"
+        sub.mkdir(parents=True)
+        self._git("init", "-b", "main", cwd=sub)
+        self._git("config", "user.name", "Test User", cwd=sub)
+        self._git("config", "user.email", "test@example.com", cwd=sub)
+        (sub / "SKILL.md").write_text("# Subskill\n", encoding="utf-8")
+        self._git("add", "-A", cwd=sub)
+        self._git("commit", "-m", "chore: subskill v1", cwd=sub)
+
+        self._write("app.py", "X = 2\n")
+
+        _, inspected = self._run_atomic("inspect")
+        self.assertEqual(len(inspected["hunks"]), 2)
+        h_app = next(h for h in inspected["hunks"] if h["path"] == "app.py")
+        h_sub = next(h for h in inspected["hunks"] if h["path"] == "vendor/subskill")
+        self.assertEqual(h_sub["new_mode"], "160000")
+
+        plan_path = self._write_plan(
+            "gitlink_add.json",
+            {
+                "base_tree_hash": inspected["base_tree_hash"],
+                "commits": [
+                    {"message": "chore(vendor): add subskill gitlink", "hunks": [h_sub["id"]]},
+                    {"message": "feat(app): update X to 2", "hunks": [h_app["id"]]},
+                ],
+            },
+        )
+        _, applied = self._run_atomic("apply", "--plan", str(plan_path))
+        self.assertTrue(applied["tree_hash_match"])
+        self.assertTrue((sub / "SKILL.md").exists())
+
+        # Now advance the subrepo to a new commit and verify gitlink modify works!
+        (sub / "SKILL.md").write_text("# Subskill v2\n", encoding="utf-8")
+        self._git("commit", "-am", "feat: subskill v2", cwd=sub)
+        _, inspected2 = self._run_atomic("inspect")
+        self.assertEqual(len(inspected2["hunks"]), 1)
+        self.assertEqual(inspected2["hunks"][0]["change_type"], "modify")
+        self._run_atomic("commit", "-m", "chore(vendor): bump subskill commit")
+        self.assertEqual(self._git("status", "--porcelain").stdout, "")
+
+    # ------------------------------------------------------------------
+    # Test 13: Unresolved merge conflict detection
+    # ------------------------------------------------------------------
+    def test_13_unresolved_merge_conflict_detection(self) -> None:
+        self._write("conflict.txt", "base\n")
+        self._commit_all("chore: base")
+
+        self._git("checkout", "-b", "feature")
+        self._write("conflict.txt", "feature side\n")
+        self._commit_all("feat: feature change")
+
+        self._git("checkout", "main")
+        self._write("conflict.txt", "main side\n")
+        self._commit_all("feat: main change")
+
+        merge_proc = self._git("merge", "feature", check=False)
+        self.assertNotEqual(merge_proc.returncode, 0)
+
+        _, err = self._run_atomic("inspect", expect_ok=False)
+        self.assertEqual(err["error_code"], "unresolved_conflicts")
+        self.assertEqual(err["conflicted_files"], ["conflict.txt"])
+
+    # ------------------------------------------------------------------
+    # Test 14: Rollback post-apply dirty guard, --force, and external script path
+    # ------------------------------------------------------------------
+    def test_14_rollback_dirty_guard_force_and_recovery_path(self) -> None:
+        self._write(".gitignore", ".venv/\n")
+        self._write("a.txt", "v1\n")
+        orig_head = self._commit_all("chore: init")
+
+        self._write(".venv/marker.txt", "keep ignored env\n")
+        self._write("a.txt", "v2\n")
+        _, committed = self._run_atomic("commit", "-m", "feat: update a.txt")
+        # Because SCRIPT_PATH is outside self.repo, recovery_command must quote full SCRIPT_PATH!
+        self.assertIn(str(SCRIPT_PATH.resolve()), committed["recovery_command"])
+
+        # Create a brand-new post-commit untracked file -> rollback without --force must refuse!
+        self._write("post_commit_wip.txt", "do not clobber silently\n")
+        _, err_dirty = self._run_atomic("rollback", expect_ok=False)
+        self.assertEqual(err_dirty["error_code"], "dirty_working_tree")
+        self.assertTrue((self.repo / "post_commit_wip.txt").exists())
+
+        # With --force: discards post-backup untracked file, preserves .gitignore'd .venv, restores v2!
+        _, forced = self._run_atomic("rollback", "--force")
+        self.assertEqual(forced["orig_head"], orig_head)
+        self.assertFalse((self.repo / "post_commit_wip.txt").exists())
+        self.assertTrue((self.repo / ".venv/marker.txt").exists())
+        self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "v2\n")
+
+        # Idempotent re-run of rollback without --force must succeed cleanly
+        _, idempotent = self._run_atomic("rollback")
+        self.assertEqual(idempotent["orig_head"], orig_head)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
