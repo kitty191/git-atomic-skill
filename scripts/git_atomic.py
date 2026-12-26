@@ -20,7 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 BACKUP_REF_PREFIX = "refs/git-atomic-backup/"
@@ -194,11 +194,52 @@ def format_range(start: int, count: int) -> str:
     return f"{start},{count}"
 
 
+def to_posix_path(rel_path: str) -> str:
+    """Normalize any relative path string to POSIX forward-slash style."""
+    return PurePosixPath(rel_path.replace("\\", "/")).as_posix()
+
+
+def join_native(base_dir: str, posix_rel: str) -> str:
+    """Join a native OS base path with a Git POSIX relative path safely."""
+    parts = [p for p in PurePosixPath(to_posix_path(posix_rel)).parts if p not in ("", ".")]
+    return os.path.join(base_dir, *parts) if parts else base_dir
+
+
+def quote_cli_arg(arg: str) -> str:
+    """Quote a CLI argument safely for the host platform shell."""
+    if os.name == "nt":
+        if not arg or any(ch in arg for ch in ' \t"&|<>^()'):
+            escaped = arg.replace('"', '\\"')
+            return f'"{escaped}"'
+        return arg
+    return shlex.quote(arg)
+
+
+def _clear_readonly_and_retry(
+    func: Callable[..., Any], path: str, _exc: Any
+) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+    except OSError:
+        pass
+
+
+def rmtree_force(path: str | os.PathLike[str]) -> None:
+    """Remove a directory tree, clearing Windows read-only .git bits on Python 3.10+."""
+    if not os.path.lexists(path):
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_clear_readonly_and_retry)
+
+
 class GitRepo:
     """Thin subprocess wrapper around Git anchored at repository root."""
 
     def __init__(self, start_dir: str | None = None) -> None:
-        self.start_dir = os.path.abspath(start_dir or os.getcwd())
+        self.start_dir = os.path.realpath(start_dir or os.getcwd())
         root_proc = self._exec(
             ["rev-parse", "--show-toplevel"],
             cwd=self.start_dir,
@@ -217,6 +258,7 @@ class GitRepo:
         self.common_dir = self._resolve_git_path(
             self._text(["rev-parse", "--git-common-dir"]).strip()
         )
+        self._ignore_case: bool | None = None
 
     def _resolve_git_path(self, raw_path: str) -> str:
         if os.path.isabs(raw_path):
@@ -315,6 +357,19 @@ class GitRepo:
     def cat_blob(self, oid: str) -> bytes:
         return self._bytes(["cat-file", "blob", oid])
 
+    def is_ignore_case(self) -> bool:
+        if self._ignore_case is None:
+            proc = self._exec(
+                ["config", "--bool", "--get", "core.ignorecase"], check=False
+            )
+            if proc.returncode == 0:
+                self._ignore_case = (
+                    decode_text(proc.stdout).strip().lower() == "true"
+                )
+            else:
+                self._ignore_case = os.name == "nt"
+        return self._ignore_case
+
     def has_user_identity(self) -> bool:
         name = self._exec(["config", "--get", "user.name"], check=False)
         email = self._exec(["config", "--get", "user.email"], check=False)
@@ -352,13 +407,15 @@ class GitRepo:
         """
         self.check_no_unresolved_conflicts()
         real_index = self.git_path("index")
-        with tempfile.TemporaryDirectory(prefix="git-atomic-idx-") as tmp_dir:
+        tmp_dir = tempfile.mkdtemp(prefix="git-atomic-idx-")
+        try:
             tmp_index = os.path.join(tmp_dir, "index")
             env = dict(os.environ)
             env["GIT_INDEX_FILE"] = tmp_index
 
             if os.path.exists(real_index):
                 shutil.copy2(real_index, tmp_index)
+                os.chmod(tmp_index, stat.S_IWRITE | stat.S_IREAD)
             else:
                 self._exec(["read-tree", head_commit], env=env)
 
@@ -366,6 +423,8 @@ class GitRepo:
             self._exec(["add", "-A"], env=env)
             working_tree = self._text(["write-tree"], env=env).strip()
             return working_tree, staged_tree
+        finally:
+            rmtree_force(tmp_dir)
 
     def parse_status_sources(self) -> dict[str, list[str]]:
         """Map repo-relative POSIX paths to staged/unstaged/untracked labels."""
@@ -420,7 +479,7 @@ class GitRepo:
             "staged_tree_hash": snap.staged_tree_hash,
             "hunk_ids": [h.id for h in snap.hunks],
         }
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, indent=2, ensure_ascii=False)
             fh.write("\n")
         return path
@@ -475,13 +534,13 @@ def parse_raw_diff_tree(
 
         if status.startswith(("R", "C")):
             nul3 = raw.index(b"\x00", pos)
-            path2 = decode_path(raw[pos:nul3])
+            path2 = to_posix_path(decode_path(raw[pos:nul3]))
             pos = nul3 + 1
-            old_path: str | None = path1
+            old_path: str | None = to_posix_path(path1)
             path = path2
         else:
             old_path = None
-            path = path1
+            path = to_posix_path(path1)
 
         src = sorted(
             set(status_sources.get(path, []))
@@ -1119,11 +1178,14 @@ def inspect_workspace(
 def load_plan_file(plan_path: str) -> dict[str, Any]:
     try:
         if plan_path == "-":
-            raw = sys.stdin.read()
+            if hasattr(sys.stdin, "buffer"):
+                raw = sys.stdin.buffer.read().decode("utf-8-sig")
+            else:
+                raw = sys.stdin.read()
         else:
-            with open(plan_path, "r", encoding="utf-8") as fh:
-                raw = fh.read()
-    except OSError as exc:
+            with open(plan_path, "rb") as fh:
+                raw = fh.read().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
         raise AtomicError(
             "plan_read_error",
             f"Unable to read plan file {plan_path!r}: {exc}",
@@ -1345,7 +1407,9 @@ def build_shifted_unified_diff(
 
 
 def apply_chmod_on_disk(wt_dir: str, rel_path: str, mode_str: str) -> None:
-    full_path = os.path.join(wt_dir, rel_path)
+    if os.name == "nt":
+        return
+    full_path = join_native(wt_dir, rel_path)
     if os.path.islink(full_path) or not os.path.exists(full_path):
         return
     st = os.stat(full_path)
@@ -1474,7 +1538,7 @@ def run_verify(
                             ["update-index", "--force-remove", "--", cur],
                             cwd=wt_dir,
                         )
-                        shutil.rmtree(os.path.join(wt_dir, cur), ignore_errors=True)
+                        rmtree_force(join_native(wt_dir, cur))
                     else:
                         repo._exec(["rm", "-f", "--quiet", "--", cur], cwd=wt_dir)
 
@@ -1482,7 +1546,7 @@ def run_verify(
                 for u in renames:
                     assert u.old_path is not None
                     cur = current_path[u.file_key]
-                    dest_full = os.path.join(wt_dir, u.path)
+                    dest_full = join_native(wt_dir, u.path)
                     parent = os.path.dirname(dest_full)
                     if parent:
                         os.makedirs(parent, exist_ok=True)
@@ -1491,7 +1555,7 @@ def run_verify(
 
                 # 3. Additions (text, empty, symlink, binary, submodule gitlink)
                 for u in adds:
-                    dest_full = os.path.join(wt_dir, u.path)
+                    dest_full = join_native(wt_dir, u.path)
                     if os.path.lexists(dest_full):
                         raise AtomicError(
                             "path_collision",
@@ -1531,16 +1595,17 @@ def run_verify(
                 # 4. Typechanges (regular file <-> symlink / gitlink)
                 for u in typechanges:
                     cur = current_path[u.file_key]
+                    cur_full = join_native(wt_dir, cur)
                     if u.old_mode == "160000":
                         repo._exec(
                             ["update-index", "--force-remove", "--", cur],
                             cwd=wt_dir,
                         )
-                        shutil.rmtree(os.path.join(wt_dir, cur), ignore_errors=True)
+                        rmtree_force(cur_full)
                     else:
                         repo._exec(["rm", "-f", "--quiet", "--", cur], cwd=wt_dir)
                     if u.new_mode == "160000":
-                        os.makedirs(os.path.join(wt_dir, cur), exist_ok=True)
+                        os.makedirs(cur_full, exist_ok=True)
                         repo._exec(
                             [
                                 "update-index",
@@ -1565,7 +1630,7 @@ def run_verify(
                 # 5. Binary and gitlink modifications
                 for u in gitlink_mods:
                     cur = current_path[u.file_key]
-                    os.makedirs(os.path.join(wt_dir, cur), exist_ok=True)
+                    os.makedirs(join_native(wt_dir, cur), exist_ok=True)
                     repo._exec(
                         [
                             "update-index",
@@ -1600,7 +1665,7 @@ def run_verify(
                         applied_hunks[fkey],
                     )
                     ap = repo._exec(
-                        ["apply", "--index", "--whitespace=nowarn"],
+                        ["apply", "-p1", "--index", "--whitespace=nowarn"],
                         cwd=wt_dir,
                         input_bytes=patch_bytes,
                         check=False,
@@ -1671,6 +1736,8 @@ def run_verify(
                     cwd=wt_dir,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 check_info = {
                     "command": check_cmd,
@@ -1755,7 +1822,7 @@ def run_verify(
             repo._exec(
                 ["worktree", "remove", "--force", wt_dir], check=False
             )
-        shutil.rmtree(tmp_root, ignore_errors=True)
+        rmtree_force(tmp_root)
         repo._exec(["worktree", "prune"], check=False)
 
 
@@ -1852,14 +1919,19 @@ def list_backup_refs(repo: GitRepo) -> list[dict[str, Any]]:
 def build_recovery_commands(
     repo: GitRepo, backup_ref: str, snapshot: WorkspaceSnapshot
 ) -> tuple[str, str]:
-    script_file = Path(__file__).resolve()
-    repo_root_path = Path(repo.root).resolve()
+    script_file = os.path.realpath(__file__)
+    repo_root_real = os.path.realpath(repo.root)
+    script_expr: str | None = None
     try:
-        rel_script = script_file.relative_to(repo_root_path).as_posix()
-        script_expr = shlex.quote(rel_script)
+        rel = os.path.relpath(script_file, repo_root_real)
+        if not rel.startswith("..") and rel != ".":
+            script_expr = quote_cli_arg(to_posix_path(rel))
     except ValueError:
-        script_expr = shlex.quote(str(script_file))
-    script_recovery = f"python3 {script_expr} rollback --ref {backup_ref}"
+        script_expr = None
+    if script_expr is None:
+        script_expr = quote_cli_arg(script_file)
+    py_cmd = "python" if os.name == "nt" else "python3"
+    script_recovery = f"{py_cmd} {script_expr} rollback --ref {backup_ref}"
     git_recovery = (
         f"git reset --hard {snapshot.head_commit} && "
         f"git read-tree --reset -u {backup_ref} && "
@@ -2087,12 +2159,23 @@ def cmd_rollback(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
 def normalize_user_path(repo: GitRepo, user_path: str) -> str:
     """Resolve a user-supplied file or directory path to a repo-relative POSIX path.
 
-    Preserves leaf symlinks without dereferencing them (so `commit --paths link.py`
-    matches `link.py` rather than its symlink target).
+    Handles POSIX and Windows drive/backslash paths while preserving leaf symlinks
+    without dereferencing them.
     """
     cleaned = user_path.rstrip("/\\")
     if not cleaned:
         cleaned = user_path
+    if os.name != "nt" and "\\" in cleaned:
+        candidate = (
+            cleaned
+            if os.path.isabs(cleaned)
+            else os.path.join(repo.start_dir, cleaned)
+        )
+        if not os.path.lexists(candidate):
+            cleaned = cleaned.replace("\\", "/")
+    # Handle Windows drive root like 'C:' after stripping trailing slash
+    if os.name == "nt" and len(cleaned) == 2 and cleaned[1] == ":":
+        cleaned = cleaned + "\\"
     raw_joined = (
         cleaned
         if os.path.isabs(cleaned)
@@ -2112,18 +2195,26 @@ def normalize_user_path(repo: GitRepo, user_path: str) -> str:
             "invalid_path",
             f"Path {user_path!r} is outside repository root {repo.root!r}.",
         ) from exc
-    if rel.startswith("..") or rel == ".":
+    posix_rel = to_posix_path(rel)
+    if posix_rel == "." or posix_rel == ".." or posix_rel.startswith("../"):
         raise AtomicError(
             "invalid_path",
             f"Path {user_path!r} is outside repository root {repo.root!r}.",
         )
-    return Path(rel).as_posix()
+    return posix_rel
 
 
-def path_matches_spec(hunk_path: str | None, spec: str) -> bool:
+def path_matches_spec(
+    hunk_path: str | None, spec: str, *, ignore_case: bool = False
+) -> bool:
     if hunk_path is None:
         return False
-    return hunk_path == spec or hunk_path.startswith(spec + "/")
+    hp = to_posix_path(hunk_path)
+    sp = to_posix_path(spec)
+    if ignore_case or os.name == "nt":
+        hp = hp.lower()
+        sp = sp.lower()
+    return hp == sp or hp.startswith(sp + "/")
 
 
 def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
@@ -2180,12 +2271,14 @@ def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
 
     # Scoped Micro-Commit Mode (--paths): verify selected files/directories in an
     # isolated worktree so the commit is proven self-contained without unstaged WIP files.
+    ignore_case = repo.is_ignore_case()
     target_specs = [normalize_user_path(repo, p) for p in args.paths]
     unmatched = [
         spec
         for spec in target_specs
         if not any(
-            path_matches_spec(h.path, spec) or path_matches_spec(h.old_path, spec)
+            path_matches_spec(h.path, spec, ignore_case=ignore_case)
+            or path_matches_spec(h.old_path, spec, ignore_case=ignore_case)
             for h in snap.hunks
         )
     ]
@@ -2200,7 +2293,8 @@ def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
         h
         for h in snap.hunks
         if any(
-            path_matches_spec(h.path, spec) or path_matches_spec(h.old_path, spec)
+            path_matches_spec(h.path, spec, ignore_case=ignore_case)
+            or path_matches_spec(h.old_path, spec, ignore_case=ignore_case)
             for spec in target_specs
         )
     ]
@@ -2505,6 +2599,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
     parser = build_parser()
     args = parser.parse_args(argv)
     json_out = bool(getattr(args, "json_out", False))

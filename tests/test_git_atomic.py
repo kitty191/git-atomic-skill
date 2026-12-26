@@ -5,34 +5,71 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "git_atomic.py"
+
+
+def _clear_readonly_and_retry(
+    func: Callable[..., Any], path: str, _exc: Any
+) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+    except OSError:
+        pass
+
+
+def rmtree_force(path: str | os.PathLike[str]) -> None:
+    """Remove directory tree cleanly across Linux, macOS, and Windows (read-only .git)."""
+    if not os.path.lexists(path):
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_clear_readonly_and_retry)
+
+
+def can_create_symlink(probe_dir: Path) -> bool:
+    link = probe_dir / "_symlink_probe"
+    try:
+        os.symlink("target_probe", link)
+        return True
+    except (OSError, NotImplementedError):
+        return False
+    finally:
+        try:
+            if os.path.lexists(link):
+                os.unlink(link)
+        except OSError:
+            pass
 
 
 class GitAtomicTestCase(unittest.TestCase):
     """Helper base class provisioning isolated real Git repositories."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="git-atomic-test-")
-        self.repo = Path(self._tmp.name) / "repo"
-        self.plan_dir = Path(self._tmp.name) / "plans"
+        self._tmp_dir = tempfile.mkdtemp(prefix="git-atomic-test-")
+        self.repo = Path(self._tmp_dir) / "repo"
+        self.plan_dir = Path(self._tmp_dir) / "plans"
         self.repo.mkdir()
         self.plan_dir.mkdir()
         self._git("init", "-b", "main")
         self._git("config", "user.name", "Test User")
         self._git("config", "user.email", "test@example.com")
         self._git("config", "commit.gpgsign", "false")
+        self._git("config", "core.autocrlf", "false")
 
     def tearDown(self) -> None:
-        self._tmp.cleanup()
+        rmtree_force(self._tmp_dir)
 
     def _git(
         self,
@@ -45,6 +82,8 @@ class GitAtomicTestCase(unittest.TestCase):
             cwd=str(cwd or self.repo),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if check and proc.returncode != 0:
             self.fail(
@@ -64,6 +103,8 @@ class GitAtomicTestCase(unittest.TestCase):
             cwd=str(cwd or self.repo),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         try:
             payload = json.loads(proc.stdout)
@@ -95,15 +136,15 @@ class GitAtomicTestCase(unittest.TestCase):
         if isinstance(content, bytes):
             full.write_bytes(content)
         else:
-            full.write_text(content, encoding="utf-8")
-        if executable:
+            full.write_text(content, encoding="utf-8", newline="\n")
+        if executable and os.name != "nt":
             mode = full.stat().st_mode
             full.chmod(mode | 0o111)
         return full
 
     def _write_plan(self, name: str, plan: dict[str, Any]) -> Path:
         path = self.plan_dir / name
-        path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        path.write_text(json.dumps(plan, indent=2), encoding="utf-8", newline="\n")
         return path
 
     def _commit_all(self, message: str) -> str:
@@ -119,14 +160,18 @@ class GitAtomicTestCase(unittest.TestCase):
         self.assertEqual(wt_count, 1, f"Leaked temporary worktrees:\n{wt_out}")
 
     def _snapshot_disk_files(self) -> dict[str, tuple[bytes, bool]]:
-        """Capture exact raw bytes and executable bit of every non-.git file."""
+        """Capture exact raw bytes and (on POSIX) executable bit of every non-.git file."""
         out: dict[str, tuple[bytes, bool]] = {}
         for root, dirs, files in os.walk(self.repo):
             dirs[:] = [d for d in dirs if d != ".git"]
             for fname in files:
                 full = Path(root) / fname
                 rel = full.relative_to(self.repo).as_posix()
-                is_exec = bool(stat.S_IMODE(full.stat().st_mode) & 0o111)
+                is_exec = (
+                    bool(stat.S_IMODE(full.stat().st_mode) & 0o111)
+                    if os.name != "nt"
+                    else False
+                )
                 out[rel] = (full.read_bytes(), is_exec)
         return out
 
@@ -248,17 +293,22 @@ class GitAtomicTestCase(unittest.TestCase):
         # 3. Delete tracked file
         (self.repo / "obsolete.txt").unlink()
 
-        # 4. Modify + chmod +x on filename with spaces
-        space_script = self._write(
-            "my scripts/run tool.sh",
-            "#!/bin/sh\necho new\n",
-            executable=True,
-        )
-        self.assertTrue(bool(stat.S_IMODE(space_script.stat().st_mode) & 0o111))
-
-        # 5. Pure chmod +x on tracked file
-        helper = self.repo / "bin/helper.sh"
-        helper.chmod(helper.stat().st_mode | 0o111)
+        # 4. Modify + executable mode change (100644 -> 100755) on filename with spaces.
+        # On Windows NTFS, os.chmod does not map to Git's 100755 bit (core.filemode=false),
+        # so we mark +x via git update-index --chmod=+x while leaving the text edit unstaged.
+        if os.name == "nt":
+            self._git("update-index", "--chmod=+x", "--", "my scripts/run tool.sh")
+            self._write("my scripts/run tool.sh", "#!/bin/sh\necho new\n")
+            self._git("update-index", "--chmod=+x", "--", "bin/helper.sh")
+        else:
+            space_script = self._write(
+                "my scripts/run tool.sh",
+                "#!/bin/sh\necho new\n",
+                executable=True,
+            )
+            self.assertTrue(bool(stat.S_IMODE(space_script.stat().st_mode) & 0o111))
+            helper = self.repo / "bin/helper.sh"
+            helper.chmod(helper.stat().st_mode | 0o111)
 
         before_disk = self._snapshot_disk_files()
         _, inspected = self._run_atomic("inspect")
@@ -309,9 +359,11 @@ class GitAtomicTestCase(unittest.TestCase):
         self.assertEqual(self._git("rev-parse", "HEAD^{tree}").stdout.strip(), base_tree)
         self.assertEqual(self._git("status", "--porcelain").stdout, "")
 
-        # Verify modes in git tree and on disk
+        # Verify 100755 executable modes in Git tree across Linux, macOS, and Windows
         ls_tree = self._git("ls-tree", "-r", "HEAD").stdout
         self.assertIn("100755 blob", ls_tree)
+        self.assertRegex(ls_tree, r"100755 blob [0-9a-f]+\tmy scripts/run tool\.sh")
+        self.assertRegex(ls_tree, r"100755 blob [0-9a-f]+\tbin/helper\.sh")
         self.assertEqual(self._snapshot_disk_files(), before_disk)
         self._assert_single_worktree()
 
@@ -369,7 +421,7 @@ class GitAtomicTestCase(unittest.TestCase):
             },
         )
 
-        check_cmd = f"{sys.executable} -m unittest test_app.py"
+        check_cmd = f'"{sys.executable}" -m unittest test_app.py'
         _, err = self._run_atomic(
             "verify", "--plan", str(bad_plan), "--check", check_cmd, expect_ok=False
         )
@@ -691,7 +743,7 @@ class GitAtomicTestCase(unittest.TestCase):
             "--plan",
             str(plan_path),
             "--check",
-            f"{sys.executable} -c \"import root_file\"",
+            f'"{sys.executable}" -c "import root_file"',
             cwd=deep_cwd,
         )
         _, applied = self._run_atomic("apply", "--plan", str(plan_path), cwd=deep_cwd)
@@ -715,7 +767,7 @@ class GitAtomicTestCase(unittest.TestCase):
         self._write("wip_untracked.txt", "keep me untracked\n")
 
         # Scoped micro-commit: only commit calc.py, verify in clean worktree, leave WIP untouched!
-        check_cmd = f"{sys.executable} -c \"import calc; assert calc.mul(3, 4) == 12\""
+        check_cmd = f'"{sys.executable}" -c "import calc; assert calc.mul(3, 4) == 12"'
         _, scoped = self._run_atomic(
             "commit",
             "-m",
@@ -801,6 +853,8 @@ class GitAtomicTestCase(unittest.TestCase):
             cwd=str(self.plan_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(proc_inspect.returncode, 0, proc_inspect.stderr)
         self.assertIn("[H001]", proc_inspect.stdout)
@@ -820,6 +874,8 @@ class GitAtomicTestCase(unittest.TestCase):
             input=plan_json,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(proc_apply.returncode, 0, proc_apply.stderr)
         self.assertIn("Applied 1 atomic commit(s) cleanly.", proc_apply.stdout)
@@ -831,6 +887,8 @@ class GitAtomicTestCase(unittest.TestCase):
             cwd=str(self.plan_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(proc_list.returncode, 0, proc_list.stderr)
         self.assertIn("Found 1 backup(s):", proc_list.stdout)
@@ -840,6 +898,8 @@ class GitAtomicTestCase(unittest.TestCase):
             cwd=str(self.plan_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(proc_rb.returncode, 0, proc_rb.stderr)
         self.assertIn("Restored backup:", proc_rb.stdout)
@@ -848,11 +908,16 @@ class GitAtomicTestCase(unittest.TestCase):
     # Test 11: Symlink & directory-prefix --paths in Micro-Commit Mode
     # ------------------------------------------------------------------
     def test_11_symlink_and_directory_scoped_micro_commit(self) -> None:
+        symlink_supported = can_create_symlink(self.plan_dir)
+        if symlink_supported:
+            self._git("config", "core.symlinks", "true")
+
         self._write("target.txt", "v1\n")
         self._write("keep_wip.txt", "base\n")
         self._commit_all("chore: init")
 
-        os.symlink("target.txt", self.repo / "my_link.txt")
+        if symlink_supported:
+            os.symlink("target.txt", self.repo / "my_link.txt")
         self._write("pkg/mod_a.py", "A = 1\n")
         self._write("pkg/sub/mod_b.py", "B = 2\n")
         self._write("keep_wip.txt", "wip edit\n")
@@ -863,24 +928,25 @@ class GitAtomicTestCase(unittest.TestCase):
             "-m",
             "feat: bad path list",
             "--paths",
-            "my_link.txt",
+            "pkg/mod_a.py",
             "does_not_exist.py",
             expect_ok=False,
         )
         self.assertEqual(err_typo["error_code"], "no_matching_changes")
         self.assertEqual(err_typo["unmatched_paths"], ["does_not_exist.py"])
 
-        # Commit ONLY the symlink (must not dereference my_link.txt -> target.txt!)
-        _, sym_res = self._run_atomic(
-            "commit",
-            "-m",
-            "feat: add my_link symlink",
-            "--paths",
-            "my_link.txt",
-        )
-        self.assertTrue(sym_res["applied"])
-        self.assertEqual(sym_res["commits"][0]["files"], ["my_link.txt"])
-        self.assertTrue((self.repo / "my_link.txt").is_symlink())
+        if symlink_supported:
+            # Commit ONLY the symlink (must not dereference my_link.txt -> target.txt!)
+            _, sym_res = self._run_atomic(
+                "commit",
+                "-m",
+                "feat: add my_link symlink",
+                "--paths",
+                "my_link.txt",
+            )
+            self.assertTrue(sym_res["applied"])
+            self.assertEqual(sym_res["commits"][0]["files"], ["my_link.txt"])
+            self.assertTrue((self.repo / "my_link.txt").is_symlink())
 
         # Commit directory prefix 'pkg/' while leaving keep_wip.txt uncommitted
         _, dir_res = self._run_atomic(
@@ -998,6 +1064,82 @@ class GitAtomicTestCase(unittest.TestCase):
         # Idempotent re-run of rollback without --force must succeed cleanly
         _, idempotent = self._run_atomic("rollback")
         self.assertEqual(idempotent["orig_head"], orig_head)
+
+    # ------------------------------------------------------------------
+    # Test 15: Windows cross-platform compatibility (core.autocrlf=true,
+    #          UTF-8 BOM plan.json, backslash/case-insensitive paths,
+    #          git update-index --chmod=+x, and read-only file cleanup)
+    # ------------------------------------------------------------------
+    def test_15_windows_compat_autocrlf_bom_backslash_and_readonly(self) -> None:
+        self._git("config", "core.autocrlf", "true")
+        self._git("config", "core.ignorecase", "true")
+        self._git("config", "core.filemode", "false")
+
+        self._write(
+            "win_mod.py",
+            b"def top() -> int:\r\n    return 1\r\n\r\n\r\ndef mid() -> int:\r\n    return 2\r\n\r\n\r\ndef bot() -> int:\r\n    return 3\r\n",
+        )
+        self._write("tools/deploy.sh", b"#!/bin/sh\r\necho deploy\r\n")
+        self._commit_all("chore: seed autocrlf repo")
+
+        # Edit win_mod.py in two hunks with CRLF line endings + stage +x via update-index
+        self._write(
+            "win_mod.py",
+            b"def top() -> int:\r\n    return 10\r\n\r\n\r\ndef mid() -> int:\r\n    return 2\r\n\r\n\r\ndef bot() -> int:\r\n    return 30\r\n",
+        )
+        self._git("update-index", "--chmod=+x", "--", "tools/deploy.sh")
+
+        _, inspected = self._run_atomic("inspect")
+        self.assertEqual(len(inspected["hunks"]), 3)
+        win_hunks = [h["id"] for h in inspected["hunks"] if h["path"] == "win_mod.py"]
+        mode_hunk = next(
+            h["id"] for h in inspected["hunks"] if h["path"] == "tools/deploy.sh"
+        )
+        self.assertEqual(len(win_hunks), 2)
+
+        # Write plan.json encoded as UTF-8 WITH BOM (PowerShell 5.1 Out-File default)
+        bom_plan = self.plan_dir / "bom_plan.json"
+        bom_plan.write_bytes(
+            json.dumps(
+                {
+                    "base_tree_hash": inspected["base_tree_hash"],
+                    "commits": [
+                        {"message": "feat(win): update top", "hunks": [win_hunks[0]]},
+                        {"message": "feat(win): update bot", "hunks": [win_hunks[1]]},
+                        {"message": "chore(tools): mark deploy executable", "hunks": [mode_hunk]},
+                    ],
+                }
+            ).encode("utf-8-sig")
+        )
+
+        check_cmd = f'"{sys.executable}" -c "import win_mod; assert isinstance(win_mod.top(), int)"'
+        _, applied = self._run_atomic(
+            "apply", "--plan", str(bom_plan), "--check", check_cmd
+        )
+        self.assertTrue(applied["tree_hash_match"])
+        self.assertEqual(self._git("status", "--porcelain").stdout, "")
+
+        # Test backslash + mixed-case directory path in Micro-Commit Mode (`TOOLS\`)
+        self._write("tools/extra.py", "EXTRA = 42\n")
+        self._write("unrelated.txt", "leave me\n")
+        _, scoped = self._run_atomic(
+            "commit",
+            "-m",
+            "feat(tools): add extra helper",
+            "--paths",
+            r"TOOLS\extra.py",
+        )
+        self.assertTrue(scoped["applied"])
+        self.assertIn("unrelated.txt", self._git("status", "--porcelain").stdout)
+
+        # Verify rmtree_force cleans read-only files cleanly
+        ro_dir = self.plan_dir / "readonly_probe"
+        ro_dir.mkdir()
+        ro_file = ro_dir / "packed-refs"
+        ro_file.write_bytes(b"readonly")
+        os.chmod(ro_file, stat.S_IREAD)
+        rmtree_force(ro_dir)
+        self.assertFalse(ro_dir.exists())
 
 
 if __name__ == "__main__":
