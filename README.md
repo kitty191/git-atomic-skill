@@ -8,6 +8,12 @@
 
 **A cross-platform Agent Skill with a zero-dependency, hunk-level Git engine that turns messy AI edits into verified, bisectable atomic commits—without losing a single byte.**
 
+<p align="center">
+  <img src="assets/demo.gif" alt="git-atomic-skill terminal demo: splitting 7 tangled hunks across 4 files into 4 verified atomic commits" width="100%">
+  <br>
+  <em>7 tangled hunks across 4 files → isolated worktree unit tests per commit → byte-exact tree hash check → 4 clean Conventional Commits</em>
+</p>
+
 > Stop shipping giant 40-file `"wip: implement everything"` commits. Every intermediate commit compiles, passes tests, and matches your original working tree hash byte-for-byte.
 
 <details>
@@ -271,6 +277,10 @@ git-atomic-skill/
 │   └── commit-rules.md          # Atomic commit heuristics, Conventional Commits & anti-patterns
 ├── tests/
 │   └── test_git_atomic.py       # Real-repo integration test suite (unittest)
+├── assets/
+│   └── demo.gif                 # 17s HD terminal walkthrough recorded with VHS
+├── demo/
+│   └── demo.tape                # Reproducible VHS recording script
 ├── .github/
 │   └── workflows/ci.yml         # Linux & macOS CI across Python 3.10 / 3.11 / 3.12
 ├── .gitignore
