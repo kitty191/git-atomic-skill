@@ -49,7 +49,7 @@ Use during active development so messy diffs never accumulate in the first place
      --check "<project test or build command>" \
      --json
    ```
-   - If unrelated WIP files are already present in the workspace, pass `--paths <file1> <file2> ...`. The engine verifies those paths in an isolated worktree without the WIP files, ensuring the commit stands on its own.
+   - If unrelated WIP files are already present in the workspace, pass `--paths <path1> <path2> ...` (accepts both individual file paths, including symlinks, and directory prefixes like `src/`). The engine verifies those paths in an isolated worktree without the WIP files, ensuring the commit stands on its own.
 3. If multiple unrelated edits accidentally accumulate in the same file, immediately switch to **Slice Mode**.
 
 ---
@@ -139,7 +139,7 @@ Every `apply` and `commit` stores the complete pre-operation working tree, index
   ```bash
   python3 <skill_dir>/scripts/git_atomic.py rollback --list --json
   ```
-- **Restore the most recent backup (or pass `--ref <ref>`):**
+- **Restore the most recent backup (pass `--ref <ref>` for a specific point, or `--force` to discard post-backup uncommitted edits):**
   ```bash
   python3 <skill_dir>/scripts/git_atomic.py rollback --json
   ```

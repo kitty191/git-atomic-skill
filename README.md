@@ -182,7 +182,9 @@ Recover with:     python3 scripts/git_atomic.py rollback --ref refs/git-atomic-b
 
 ## Installation
 
-Zero pip packages required—only **Python 3.10+** and **Git**. Clone directly into your Agent's `skills/` directory:
+Zero pip packages required—only **Python 3.10+** and **Git**. Clone directly into your Agent's `skills/` directory (or install via `npx skills add kitty191/git-atomic-skill`):
+
+> **Tip for workspace-scoped installs:** If you clone the skill into a project workspace directory (`.agents/skills/`, `.claude/skills/`, or `.cursor/skills/`) and do not wish to commit the skill directory into your project repository, add that path to `.git/info/exclude` or `.gitignore` (or install globally in `~/`).
 
 ### Antigravity
 
@@ -242,9 +244,9 @@ Every subcommand supports `--json` (structured machine-readable output) and `--r
 | `inspect [--json] [--hunk H001] [--full-preview]` | Dissects all staged, unstaged, and untracked changes into stable hunk IDs (`H001..HNNN`) and saves the baseline `base_tree_hash`. |
 | `validate-plan --plan <file\|-> [--json]` | Checks `plan.json` schema, snapshot freshness, and ensures 100% disjoint hunk coverage (no missing, duplicate, or unknown IDs). |
 | `verify --plan <file\|-> [--check "<cmd>"] [--json]` | Replays every commit in an isolated temporary `git worktree`, runs `--check` after each commit, and verifies byte-exact `HEAD^{tree}` match without touching your workspace. |
-| `apply --plan <file\|-> [--check "<cmd>"] [--json]` | Runs full `verify`, writes a hidden recovery snapshot to `refs/git-atomic-backup/<timestamp>`, and lands the verified commits onto your branch. |
-| `rollback [--list] [--ref <ref>] [--drop] [--json]` | Lists available backups or restores exact pre-apply `HEAD`, branch, working tree (including deletions & untracked files), and staged index state. |
-| `commit -m "<msg>" [--paths ...] [--check "<cmd>"] [--json]` | **Micro-Commit Mode**: verifies and creates a single atomic commit in an isolated worktree (with backup ref). With `--paths`, leaves other WIP files safely untouched. |
+| `apply --plan <file\|-> [--check "<cmd>"] [--no-gpg-sign] [--json]` | Runs full `verify`, writes a hidden recovery snapshot to `refs/git-atomic-backup/<timestamp>`, and lands the verified commits onto your branch. |
+| `rollback [--list] [--ref <ref>] [--force] [--drop] [--json]` | Lists available backups or restores exact pre-apply `HEAD`, branch, working tree (including deletions & untracked files), and staged index state. |
+| `commit -m "<msg>" [--paths ...] [--check "<cmd>"] [--no-gpg-sign] [--json]` | **Micro-Commit Mode**: verifies and creates a single atomic commit in an isolated worktree (with backup ref). With `--paths` (files or directories), leaves other WIP files safely untouched. |
 
 ---
 
