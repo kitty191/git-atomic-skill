@@ -14,6 +14,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -101,6 +102,7 @@ class HunkUnit:
     line_delta: int = 0
     raw_body_bytes: bytes = b""
     is_typechange: bool = False
+    is_gitlink: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -323,12 +325,32 @@ class GitRepo:
             and bool(decode_text(email.stdout).strip())
         )
 
+    def check_no_unresolved_conflicts(self) -> None:
+        unmerged = self._bytes(["ls-files", "-u", "-z"])
+        if not unmerged:
+            return
+        files: set[str] = set()
+        for entry in unmerged.split(b"\x00"):
+            if not entry:
+                continue
+            tab_idx = entry.find(b"\t")
+            if tab_idx != -1:
+                files.add(decode_path(entry[tab_idx + 1 :]))
+        sorted_files = sorted(files)
+        raise AtomicError(
+            "unresolved_conflicts",
+            f"Repository has unresolved merge conflicts in {len(sorted_files)} file(s): "
+            f"{', '.join(sorted_files)}. Resolve conflicts before running git-atomic.",
+            {"conflicted_files": sorted_files},
+        )
+
     def compute_working_and_staged_trees(self, head_commit: str) -> tuple[str, str]:
         """Compute canonical tree hashes of the real index and full working tree.
 
         Uses a temporary GIT_INDEX_FILE outside the repository so the user's
         real index and working tree are never modified or locked.
         """
+        self.check_no_unresolved_conflicts()
         real_index = self.git_path("index")
         with tempfile.TemporaryDirectory(prefix="git-atomic-idx-") as tmp_dir:
             tmp_index = os.path.join(tmp_dir, "index")
@@ -703,6 +725,31 @@ def inspect_workspace(
         kind = fc.status[0]
 
         if kind == "A":
+            if fc.new_mode == "160000":
+                units.append(
+                    HunkUnit(
+                        id=next_id(),
+                        file_key=fc.file_key,
+                        path=fc.path,
+                        old_path=None,
+                        change_type="add",
+                        old_mode=fc.old_mode,
+                        new_mode=fc.new_mode,
+                        old_oid=fc.old_oid,
+                        new_oid=fc.new_oid,
+                        old_range=None,
+                        new_range=None,
+                        header=f"new submodule/gitlink ({fc.new_oid[:12]})",
+                        context="",
+                        additions=1,
+                        deletions=0,
+                        is_binary=False,
+                        sources=fc.sources,
+                        preview=f"+Subproject commit {fc.new_oid}",
+                        is_gitlink=True,
+                    )
+                )
+                continue
             blob = repo.cat_blob(fc.new_oid)
             is_symlink = fc.new_mode == "120000"
             is_bin = (not is_symlink) and (b"\x00" in blob[:8000])
@@ -773,6 +820,31 @@ def inspect_workspace(
             continue
 
         if kind == "D":
+            if fc.old_mode == "160000":
+                units.append(
+                    HunkUnit(
+                        id=next_id(),
+                        file_key=fc.file_key,
+                        path=fc.path,
+                        old_path=None,
+                        change_type="delete",
+                        old_mode=fc.old_mode,
+                        new_mode=fc.new_mode,
+                        old_oid=fc.old_oid,
+                        new_oid=fc.new_oid,
+                        old_range=None,
+                        new_range=None,
+                        header=f"deleted submodule/gitlink ({fc.old_oid[:12]})",
+                        context="",
+                        additions=0,
+                        deletions=1,
+                        is_binary=False,
+                        sources=fc.sources,
+                        preview=f"-Subproject commit {fc.old_oid}",
+                        is_gitlink=True,
+                    )
+                )
+                continue
             blob = repo.cat_blob(fc.old_oid)
             is_symlink = fc.old_mode == "120000"
             is_bin = (not is_symlink) and (b"\x00" in blob[:8000])
@@ -847,6 +919,7 @@ def inspect_workspace(
                     sources=fc.sources,
                     preview=f"[typechange: {fc.path} {fc.old_mode} -> {fc.new_mode}]",
                     is_typechange=True,
+                    is_gitlink=(fc.old_mode == "160000" or fc.new_mode == "160000"),
                 )
             )
             continue
@@ -881,10 +954,40 @@ def inspect_workspace(
         mode_handled_by_binary = False
 
         if content_changed:
-            old_blob = repo.cat_blob(fc.old_oid)
-            new_blob = repo.cat_blob(fc.new_oid)
+            if fc.old_mode == "160000" or fc.new_mode == "160000":
+                mode_handled_by_binary = True
+                units.append(
+                    HunkUnit(
+                        id=next_id(),
+                        file_key=fc.file_key,
+                        path=fc.path,
+                        old_path=fc.old_path,
+                        change_type="modify",
+                        old_mode=fc.old_mode,
+                        new_mode=fc.new_mode,
+                        old_oid=fc.old_oid,
+                        new_oid=fc.new_oid,
+                        old_range=None,
+                        new_range=None,
+                        header=f"submodule update {fc.old_oid[:12]} -> {fc.new_oid[:12]}",
+                        context="",
+                        additions=1,
+                        deletions=1,
+                        is_binary=False,
+                        sources=fc.sources,
+                        preview=f"-Subproject commit {fc.old_oid}\n+Subproject commit {fc.new_oid}",
+                        is_gitlink=True,
+                    )
+                )
+                old_blob = b""
+                new_blob = b""
+            else:
+                old_blob = repo.cat_blob(fc.old_oid)
+                new_blob = repo.cat_blob(fc.new_oid)
             is_symlink = fc.old_mode == "120000" or fc.new_mode == "120000"
-            if is_symlink:
+            if fc.old_mode == "160000" or fc.new_mode == "160000":
+                pass
+            elif is_symlink:
                 is_bin = True
                 parsed_hunks: list[ParsedHunk] = []
             else:
@@ -910,7 +1013,9 @@ def inspect_workspace(
                     is_bin = True
                     parsed_hunks = []
 
-            if is_bin:
+            if fc.old_mode == "160000" or fc.new_mode == "160000":
+                pass
+            elif is_bin:
                 mode_handled_by_binary = True
                 units.append(
                     HunkUnit(
@@ -1260,6 +1365,7 @@ def run_verify(
     require_full_coverage: bool = True,
     assert_final_tree: bool = True,
     for_apply: bool = False,
+    no_gpg_sign: bool = False,
     check_saved_snapshot: bool = True,
     on_verified: Callable[[str, list[dict[str, Any]]], dict[str, Any]]
     | None = None,
@@ -1286,7 +1392,7 @@ def run_verify(
     hunk_by_id = {h.id: h for h in snapshot.hunks}
     all_modify_by_file: dict[str, list[HunkUnit]] = {}
     for h in snapshot.hunks:
-        if h.change_type == "modify":
+        if h.change_type == "modify" and not h.is_gitlink:
             all_modify_by_file.setdefault(h.file_key, []).append(h)
 
     current_path: dict[str, str] = {
@@ -1298,7 +1404,7 @@ def run_verify(
 
     has_identity = repo.has_user_identity()
     commit_prefix_args: list[str] = []
-    if not for_apply:
+    if not for_apply or no_gpg_sign:
         commit_prefix_args.extend(["-c", "commit.gpgsign=false"])
     if not has_identity:
         commit_prefix_args.extend(
@@ -1345,7 +1451,14 @@ def run_verify(
             typechanges = [
                 u for u in commit_units if u.change_type == "mode" and u.is_typechange
             ]
-            text_mods = [u for u in commit_units if u.change_type == "modify"]
+            gitlink_mods = [
+                u for u in commit_units if u.change_type == "modify" and u.is_gitlink
+            ]
+            text_mods = [
+                u
+                for u in commit_units
+                if u.change_type == "modify" and not u.is_gitlink
+            ]
             mode_mods = [
                 u
                 for u in commit_units
@@ -1356,7 +1469,14 @@ def run_verify(
                 # 1. Deletions
                 for u in deletes:
                     cur = current_path[u.file_key]
-                    repo._exec(["rm", "-f", "--quiet", "--", cur], cwd=wt_dir)
+                    if u.is_gitlink:
+                        repo._exec(
+                            ["update-index", "--force-remove", "--", cur],
+                            cwd=wt_dir,
+                        )
+                        shutil.rmtree(os.path.join(wt_dir, cur), ignore_errors=True)
+                    else:
+                        repo._exec(["rm", "-f", "--quiet", "--", cur], cwd=wt_dir)
 
                 # 2. Renames
                 for u in renames:
@@ -1369,7 +1489,7 @@ def run_verify(
                     repo._exec(["mv", "--", cur, u.path], cwd=wt_dir)
                     current_path[u.file_key] = u.path
 
-                # 3. Additions (text, empty, symlink, binary)
+                # 3. Additions (text, empty, symlink, binary, submodule gitlink)
                 for u in adds:
                     dest_full = os.path.join(wt_dir, u.path)
                     if os.path.lexists(dest_full):
@@ -1383,35 +1503,77 @@ def run_verify(
                                 "path": u.path,
                             },
                         )
-                    repo._exec(
-                        [
-                            "update-index",
-                            "--add",
-                            "--cacheinfo",
-                            f"{u.new_mode},{u.new_oid},{u.path}",
-                        ],
-                        cwd=wt_dir,
-                    )
-                    repo._exec(
-                        ["checkout-index", "-f", "--", u.path], cwd=wt_dir
-                    )
+                    if u.is_gitlink:
+                        os.makedirs(dest_full, exist_ok=True)
+                        repo._exec(
+                            [
+                                "update-index",
+                                "--add",
+                                "--cacheinfo",
+                                f"{u.new_mode},{u.new_oid},{u.path}",
+                            ],
+                            cwd=wt_dir,
+                        )
+                    else:
+                        repo._exec(
+                            [
+                                "update-index",
+                                "--add",
+                                "--cacheinfo",
+                                f"{u.new_mode},{u.new_oid},{u.path}",
+                            ],
+                            cwd=wt_dir,
+                        )
+                        repo._exec(
+                            ["checkout-index", "-f", "--", u.path], cwd=wt_dir
+                        )
 
-                # 4. Typechanges (e.g. regular file <-> symlink)
+                # 4. Typechanges (regular file <-> symlink / gitlink)
                 for u in typechanges:
                     cur = current_path[u.file_key]
-                    repo._exec(["rm", "-f", "--quiet", "--", cur], cwd=wt_dir)
+                    if u.old_mode == "160000":
+                        repo._exec(
+                            ["update-index", "--force-remove", "--", cur],
+                            cwd=wt_dir,
+                        )
+                        shutil.rmtree(os.path.join(wt_dir, cur), ignore_errors=True)
+                    else:
+                        repo._exec(["rm", "-f", "--quiet", "--", cur], cwd=wt_dir)
+                    if u.new_mode == "160000":
+                        os.makedirs(os.path.join(wt_dir, cur), exist_ok=True)
+                        repo._exec(
+                            [
+                                "update-index",
+                                "--add",
+                                "--cacheinfo",
+                                f"{u.new_mode},{u.new_oid},{cur}",
+                            ],
+                            cwd=wt_dir,
+                        )
+                    else:
+                        repo._exec(
+                            [
+                                "update-index",
+                                "--add",
+                                "--cacheinfo",
+                                f"{u.new_mode},{u.new_oid},{cur}",
+                            ],
+                            cwd=wt_dir,
+                        )
+                        repo._exec(["checkout-index", "-f", "--", cur], cwd=wt_dir)
+
+                # 5. Binary and gitlink modifications
+                for u in gitlink_mods:
+                    cur = current_path[u.file_key]
+                    os.makedirs(os.path.join(wt_dir, cur), exist_ok=True)
                     repo._exec(
                         [
                             "update-index",
-                            "--add",
                             "--cacheinfo",
                             f"{u.new_mode},{u.new_oid},{cur}",
                         ],
                         cwd=wt_dir,
                     )
-                    repo._exec(["checkout-index", "-f", "--", cur], cwd=wt_dir)
-
-                # 5. Binary modifications
                 for u in binary_mods:
                     cur = current_path[u.file_key]
                     repo._exec(
@@ -1688,9 +1850,16 @@ def list_backup_refs(repo: GitRepo) -> list[dict[str, Any]]:
 
 
 def build_recovery_commands(
-    backup_ref: str, snapshot: WorkspaceSnapshot
+    repo: GitRepo, backup_ref: str, snapshot: WorkspaceSnapshot
 ) -> tuple[str, str]:
-    script_recovery = f"python3 scripts/git_atomic.py rollback --ref {backup_ref}"
+    script_file = Path(__file__).resolve()
+    repo_root_path = Path(repo.root).resolve()
+    try:
+        rel_script = script_file.relative_to(repo_root_path).as_posix()
+        script_expr = shlex.quote(rel_script)
+    except ValueError:
+        script_expr = shlex.quote(str(script_file))
+    script_recovery = f"python3 {script_expr} rollback --ref {backup_ref}"
     git_recovery = (
         f"git reset --hard {snapshot.head_commit} && "
         f"git read-tree --reset -u {backup_ref} && "
@@ -1780,7 +1949,9 @@ def cmd_apply(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
         backup_ref, backup_sha = create_backup_ref(repo, snap)
         repo._exec(["reset", "--hard", "--quiet", final_commit_sha])
         repo.clear_snapshot_metadata()
-        script_recovery, git_recovery = build_recovery_commands(backup_ref, snap)
+        script_recovery, git_recovery = build_recovery_commands(
+            repo, backup_ref, snap
+        )
         return {
             "applied": True,
             "backup_ref": backup_ref,
@@ -1795,6 +1966,7 @@ def cmd_apply(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
         plan,
         check_cmd=args.check,
         for_apply=True,
+        no_gpg_sign=bool(getattr(args, "no_gpg_sign", False)),
         on_verified=land_commits,
     )
     result["command"] = "apply"
@@ -1839,6 +2011,23 @@ def cmd_rollback(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
     working_tree = target["working_tree_hash"]
     staged_tree = target["staged_tree_hash"]
 
+    # Guard against accidentally destroying new uncommitted edits made AFTER apply.
+    cur_head = repo.head_commit()
+    cur_head_tree = repo.tree_of(cur_head)
+    cur_wt_tree, cur_staged_tree = repo.compute_working_and_staged_trees(cur_head)
+    is_clean_now = (cur_wt_tree == cur_head_tree) and (cur_staged_tree == cur_head_tree)
+    is_already_at_backup = (cur_wt_tree == working_tree) and (cur_staged_tree == staged_tree)
+    if not is_clean_now and not is_already_at_backup and not getattr(args, "force", False):
+        raise AtomicError(
+            "dirty_working_tree",
+            "Working tree contains uncommitted changes made after the backup snapshot. "
+            "Commit or stash them first, or pass --force to discard post-backup changes.",
+            {
+                "current_working_tree_hash": cur_wt_tree,
+                "backup_working_tree_hash": working_tree,
+            },
+        )
+
     current_branch = repo.head_branch()
     if orig_branch and current_branch != orig_branch:
         branch_exists = (
@@ -1855,9 +2044,11 @@ def cmd_rollback(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
     elif orig_branch is None and current_branch is not None:
         repo._exec(["checkout", "--quiet", "--force", "--detach", orig_head])
 
-    # Reset branch/HEAD to original commit, restore full WT (including deletions
-    # and untracked files), then restore original staged index without touching WT.
+    # Reset branch/HEAD to original commit, clean post-backup untracked files if --force,
+    # restore full WT (including deletions and untracked files), then restore staged index.
     repo._exec(["reset", "--hard", "--quiet", orig_head])
+    if getattr(args, "force", False):
+        repo._exec(["clean", "-fd", "--quiet"])
     repo._exec(["read-tree", "--reset", "-u", working_tree])
     repo._exec(["read-tree", "--reset", staged_tree])
     repo.clear_snapshot_metadata()
@@ -1894,11 +2085,26 @@ def cmd_rollback(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def normalize_user_path(repo: GitRepo, user_path: str) -> str:
-    abs_p = (
-        os.path.realpath(user_path)
-        if os.path.isabs(user_path)
-        else os.path.realpath(os.path.join(repo.start_dir, user_path))
+    """Resolve a user-supplied file or directory path to a repo-relative POSIX path.
+
+    Preserves leaf symlinks without dereferencing them (so `commit --paths link.py`
+    matches `link.py` rather than its symlink target).
+    """
+    cleaned = user_path.rstrip("/\\")
+    if not cleaned:
+        cleaned = user_path
+    raw_joined = (
+        cleaned
+        if os.path.isabs(cleaned)
+        else os.path.join(repo.start_dir, cleaned)
     )
+    norm_joined = os.path.normpath(raw_joined)
+    parent_dir, leaf_name = os.path.split(norm_joined)
+    if leaf_name and leaf_name not in (".", ".."):
+        abs_p = os.path.join(os.path.realpath(parent_dir), leaf_name)
+    else:
+        abs_p = os.path.realpath(norm_joined)
+
     try:
         rel = os.path.relpath(abs_p, repo.root)
     except ValueError as exc:
@@ -1914,6 +2120,12 @@ def normalize_user_path(repo: GitRepo, user_path: str) -> str:
     return Path(rel).as_posix()
 
 
+def path_matches_spec(hunk_path: str | None, spec: str) -> bool:
+    if hunk_path is None:
+        return False
+    return hunk_path == spec or hunk_path.startswith(spec + "/")
+
+
 def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
     """Micro-Commit Mode helper: verify and land a single atomic commit."""
     snap = inspect_workspace(repo)
@@ -1923,6 +2135,7 @@ def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
             "Working tree is clean; nothing to commit.",
         )
 
+    no_gpg = bool(getattr(args, "no_gpg_sign", False))
     commit_spec: dict[str, Any] = {"message": args.message}
     if args.body:
         commit_spec["body"] = args.body
@@ -1941,7 +2154,7 @@ def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
             repo._exec(["reset", "--hard", "--quiet", final_commit_sha])
             repo.clear_snapshot_metadata()
             script_recovery, git_recovery = build_recovery_commands(
-                backup_ref, snap
+                repo, backup_ref, snap
             )
             return {
                 "applied": True,
@@ -1958,26 +2171,39 @@ def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
             plan,
             check_cmd=args.check,
             for_apply=True,
+            no_gpg_sign=no_gpg,
             check_saved_snapshot=False,
             on_verified=land_full,
         )
         result["command"] = "commit"
         return result
 
-    # Scoped Micro-Commit Mode (--paths): verify selected files in an isolated
-    # worktree so the commit is proven self-contained without unstaged WIP files.
-    target_paths = {normalize_user_path(repo, p) for p in args.paths}
+    # Scoped Micro-Commit Mode (--paths): verify selected files/directories in an
+    # isolated worktree so the commit is proven self-contained without unstaged WIP files.
+    target_specs = [normalize_user_path(repo, p) for p in args.paths]
+    unmatched = [
+        spec
+        for spec in target_specs
+        if not any(
+            path_matches_spec(h.path, spec) or path_matches_spec(h.old_path, spec)
+            for h in snap.hunks
+        )
+    ]
+    if unmatched:
+        raise AtomicError(
+            "no_matching_changes",
+            f"Requested path(s) have no uncommitted changes: {', '.join(sorted(set(unmatched)))}",
+            {"unmatched_paths": sorted(set(unmatched))},
+        )
+
     selected_hunks = [
         h
         for h in snap.hunks
-        if h.path in target_paths
-        or (h.old_path is not None and h.old_path in target_paths)
-    ]
-    if not selected_hunks:
-        raise AtomicError(
-            "no_matching_changes",
-            f"None of the requested paths have uncommitted changes: {', '.join(sorted(target_paths))}",
+        if any(
+            path_matches_spec(h.path, spec) or path_matches_spec(h.old_path, spec)
+            for spec in target_specs
         )
+    ]
 
     is_full = len(selected_hunks) == len(snap.hunks)
     plan = {
@@ -1998,7 +2224,9 @@ def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
             repo._exec(["reset", "--soft", "--quiet", final_commit_sha])
             repo._exec(["read-tree", "--reset", f"{final_commit_sha}^{{tree}}"])
         repo.clear_snapshot_metadata()
-        script_recovery, git_recovery = build_recovery_commands(backup_ref, snap)
+        script_recovery, git_recovery = build_recovery_commands(
+            repo, backup_ref, snap
+        )
         return {
             "applied": True,
             "partial": not is_full,
@@ -2016,6 +2244,7 @@ def cmd_commit(repo: GitRepo, args: argparse.Namespace) -> dict[str, Any]:
         require_full_coverage=is_full,
         assert_final_tree=is_full,
         for_apply=True,
+        no_gpg_sign=no_gpg,
         check_saved_snapshot=False,
         on_verified=land_partial,
     )
@@ -2207,6 +2436,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional shell command run after each intermediate commit before landing.",
     )
+    p_apply.add_argument(
+        "--no-gpg-sign",
+        action="store_true",
+        help="Disable GPG commit signing when creating the verified commits.",
+    )
 
     p_rollback = sub.add_parser(
         "rollback",
@@ -2227,6 +2461,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--drop",
         action="store_true",
         help="Delete the backup ref after restoring it.",
+    )
+    p_rollback.add_argument(
+        "--force",
+        action="store_true",
+        help="Discard uncommitted edits or untracked files created after the backup.",
     )
 
     p_commit = sub.add_parser(
@@ -2249,12 +2488,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--paths",
         nargs="+",
         default=None,
-        help="Optional subset of file paths to include in this micro-commit.",
+        help="Optional subset of file or directory paths to include in this micro-commit.",
     )
     p_commit.add_argument(
         "--check",
         default=None,
         help="Optional verification command executed in an isolated worktree before committing.",
+    )
+    p_commit.add_argument(
+        "--no-gpg-sign",
+        action="store_true",
+        help="Disable GPG commit signing when creating the commit.",
     )
 
     return parser
