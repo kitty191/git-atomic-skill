@@ -1,7 +1,10 @@
 # git-atomic-skill
 
+**English** | [简体中文](./README_zh.md)
+
 [![CI](https://github.com/kitty191/git-atomic-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/kitty191/git-atomic-skill/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-informational.svg)](https://github.com/kitty191/git-atomic-skill/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-brightgreen.svg)](./scripts/git_atomic.py)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-Antigravity%20%7C%20Claude%20Code%20%7C%20Codex%20%7C%20Cursor-purple.svg)](./SKILL.md)
@@ -14,19 +17,7 @@
   <em>7 tangled hunks across 4 files → isolated worktree unit tests per commit → byte-exact tree hash check → 4 clean Conventional Commits</em>
 </p>
 
-> Stop shipping giant 40-file `"wip: implement everything"` commits. Every intermediate commit compiles, passes tests, and matches your original working tree hash byte-for-byte.
-
-<details>
-<summary>🇨🇳 中文简介 (Chinese Summary)</summary>
-
-`git-atomic-skill` 是一个兼容 **Antigravity、Claude Code、Codex、Cursor** 的跨平台 Agent Skill，内置零外部依赖（纯 Python 3.10+ 标准库）的 Hunk 级 Git 原子提交引擎，彻底解决 AI 编程中“一次性改动大量文件导致提交混乱、难以 Code Review 和精确回滚”的痛点。
-
-- **双模式协同**：
-  1. **实时微提交模式（Micro-Commit Mode）**：边写边测边提交，每完成一个最小逻辑闭环自动在隔离 worktree 验绿后原子提交（支持 `--paths` 仅提交目标文件，保留其他 WIP 改动）。
-  2. **残局切片模式（Slice Mode）**：对已堆积的混杂工作区（包括 staged / unstaged / untracked、同文件多 Hunk、重命名、权限变更与二进制文件）按 `@@ -a,b +c,d @@` 精细拆解，在临时 `git worktree` 中逐提交跑测试验绿。
-- **零丢代码铁律**：落地前强制比对沙箱最终 `HEAD^{tree}` 与原工作区全量快照的 Tree Hash，逐字节一致才允许写入；落地前自动保存隐藏恢复点 `refs/git-atomic-backup/<timestamp>`，随时一键 `rollback` 无损复原。
-
-</details>
+> Stop shipping giant 40-file `"wip: implement everything"` commits. Every intermediate commit compiles, passes tests, and matches your original working tree hash byte-for-byte—verified across **Linux, macOS, and Windows**.
 
 ---
 
@@ -260,7 +251,7 @@ Every subcommand supports `--json` (structured machine-readable output) and `--r
 
 - **Zero-Loss Byte Verification**: Uses a temporary `GIT_INDEX_FILE` to compute the exact canonical Git tree hash of your entire workspace (staged + unstaged + untracked). Before `apply` touches your branch, the engine asserts `sandbox_HEAD^{tree} == base_tree_hash`.
 - **Exact Line-Offset Reconstruction**: Recomputes `@@ -a,b +c,d @@` coordinates using cumulative line deltas of previously applied hunks—splitting multiple hunks from the same file works cleanly in **any** order without `git apply` fuzz drift.
-- **Full Git Edge-Case Coverage**: Handles CRLF line endings, files missing a trailing newline at EOF, empty files, binary files, renames with multi-hunk edits, `chmod +x` mode changes, filenames with spaces, Unicode paths, and files containing literal `diff --git` strings.
+- **Full Git & Cross-Platform Coverage**: Verified on **Linux, macOS, and Windows** (Python 3.10 / 3.11 / 3.12). Handles `core.autocrlf=true`, CRLF line endings, UTF-8 BOM plan files, files missing a trailing newline at EOF, empty files, binary files, renames with multi-hunk edits, `chmod +x` / `git update-index --chmod=+x` mode changes, Windows drive/backslash & case-insensitive paths, filenames with spaces, Unicode paths, submodule gitlinks, and read-only `.git` worktree cleanup.
 - **Instant One-Click Recovery**: Every `apply` and `commit` stores a permanent Git ref at `refs/git-atomic-backup/<timestamp>` so `rollback` can restore your exact pre-split state anytime.
 - **Guaranteed Worktree Cleanup**: Temporary worktrees are always removed inside `try...finally` blocks, even when `--check` fails.
 
@@ -282,10 +273,11 @@ git-atomic-skill/
 ├── demo/
 │   └── demo.tape                # Reproducible VHS recording script
 ├── .github/
-│   └── workflows/ci.yml         # Linux & macOS CI across Python 3.10 / 3.11 / 3.12
+│   └── workflows/ci.yml         # Linux, macOS & Windows CI across Python 3.10–3.12
 ├── .gitignore
 ├── LICENSE                      # MIT License
-└── README.md
+├── README.md                    # English documentation
+└── README_zh.md                 # Simplified Chinese documentation
 ```
 
 ---
@@ -293,7 +285,11 @@ git-atomic-skill/
 ## Running Tests Locally
 
 ```bash
+# Linux / macOS
 python3 -m unittest discover -s tests -v
+
+# Windows
+python -m unittest discover -s tests -v
 ```
 
 ---
